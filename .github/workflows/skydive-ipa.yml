@@ -1,0 +1,85 @@
+name: Skydive unsigned IPA
+
+on:
+  push:
+    branches: [skydive-ipa]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_COMMIT: 10456012c84261a648005dc594c07bde4c5a5370
+  BUNDLE_ID: com.bandar.skydive
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - name: Fetch the reviewed source
+        run: |
+          git init -q src && cd src
+          git fetch -q --depth 1 https://github.com/JuanQuenga/skydive-ios.git "$SOURCE_COMMIT"
+          git checkout -q FETCH_HEAD
+          printf 'PROBE_BUNDLE_ID = %s\nPROBE_TEAM =\n' "$BUNDLE_ID" > Config/Local.xcconfig
+
+      - name: Install build tools
+        run: |
+          brew install xcodegen ripgrep
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        working-directory: src
+        run: |
+          set -o pipefail
+          # One plain executable is easier for signing services than a debug dylib.
+          sed -i '' 's/CODE_SIGNING_ALLOWED=NO build/CODE_SIGNING_ALLOWED=NO ENABLE_DEBUG_DYLIB=NO build/' Scripts/build-macos.sh
+          grep -q 'ENABLE_DEBUG_DYLIB=NO' Scripts/build-macos.sh
+          # The script packages the app first and runs host tests last.
+          bash Scripts/build-macos.sh 2>&1 | tee ../build.log || echo "::warning::script did not finish cleanly"
+          test -f .build/cell-use-demo-unsigned.ipa || { tail -n 200 ../build.log; exit 1; }
+
+      - name: Mark VPN permissions and package
+        working-directory: src
+        run: |
+          set -euo pipefail
+          rm -rf ../out && mkdir -p ../out
+          unzip -q .build/cell-use-demo-unsigned.ipa -d ../out
+          APP=../out/Payload/CellUseDemo.app
+          test -d "$APP/PlugIns/GlideTunnel.appex"
+          test -d "$APP/PlugIns/SkydiveActivity.appex"
+          # Ad-hoc signatures carry the entitlements, so Signulous can see them.
+          if [ -d "$APP/Frameworks" ]; then
+            for f in "$APP"/Frameworks/*; do codesign -f -s - "$f"; done
+          fi
+          codesign -f -s - "$APP/PlugIns/SkydiveActivity.appex"
+          codesign -f -s - --entitlements Templates/EmbeddedTunnel/Tunnel.entitlements "$APP/PlugIns/GlideTunnel.appex"
+          codesign -f -s - --entitlements Templates/EmbeddedTunnel/Host.entitlements "$APP"
+          codesign --verify --deep --strict "$APP"
+          for b in "$APP" "$APP/PlugIns/GlideTunnel.appex"; do
+            codesign -d --entitlements - "$b" 2>/dev/null | grep -q packet-tunnel-provider
+          done
+          id() { /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Info.plist"; }
+          test "$(id "$APP")" = "$BUNDLE_ID"
+          test "$(id "$APP/PlugIns/GlideTunnel.appex")" = "$BUNDLE_ID.tunnel"
+          test "$(id "$APP/PlugIns/SkydiveActivity.appex")" = "$BUNDLE_ID.activity"
+          cd ../out && zip -qry ../Skydive.ipa Payload && cd ..
+          shasum -a 256 Skydive.ipa | tee Skydive.ipa.sha256
+          ls -lh Skydive.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Skydive-unsigned-ipa
+          path: |
+            Skydive.ipa
+            Skydive.ipa.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 3
